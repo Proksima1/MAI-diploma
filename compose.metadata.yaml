@@ -1,0 +1,51 @@
+x-openmetadata: &openmetadata
+  image: docker.io/openmetadata/server:2.0.3@${OPENMETADATA_IMAGE_DIGEST:-sha256:4cdc3286d7774103c353b1d6b48a48ff5c2495a9a783259617db3ca99a0a2c76}
+  platform: ${OPENMETADATA_PLATFORM:-linux/amd64}
+  environment:
+    DB_DRIVER_CLASS: org.postgresql.Driver
+    DB_SCHEME: postgresql
+    DB_HOST: metadata-db
+    DB_PORT: "5432"
+    DB_USER: openmetadata
+    OM_DATABASE: openmetadata
+    DB_USER_PASSWORD: ${METADATA_DB_PASSWORD:?Set METADATA_DB_PASSWORD}
+    DB_PARAMS: sslmode=disable
+    SEARCH_TYPE: opensearch
+    ELASTICSEARCH_HOST: search
+    ELASTICSEARCH_PORT: "9200"
+    ELASTICSEARCH_SCHEME: http
+    PIPELINE_SERVICE_CLIENT_ENABLED: "false"
+    AUTHENTICATION_PROVIDER: basic
+    AUTHENTICATION_PUBLIC_KEYS: "[http://localhost:8585/api/v1/system/config/jwks]"
+
+services:
+  openmetadata-migrate:
+    <<: *openmetadata
+    command: ["./bootstrap/openmetadata-ops.sh", "migrate"]
+    restart: "no"
+    depends_on: &metadata-dependencies
+      metadata-db:
+        condition: service_healthy
+      search:
+        condition: service_healthy
+
+  openmetadata:
+    <<: *openmetadata
+    depends_on:
+      <<: *metadata-dependencies
+      openmetadata-migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8585:8585"
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          wget -q --spider http://127.0.0.1:8586/healthcheck
+          && : </dev/tcp/"$$DB_HOST"/"$$DB_PORT"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s

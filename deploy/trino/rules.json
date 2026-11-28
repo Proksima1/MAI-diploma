@@ -1,0 +1,40 @@
+{
+  "catalogs": [
+    {
+      "user": "fixture_writer",
+      "catalog": "lakehouse",
+      "allow": "all"
+    },
+    {
+      "user": "discovery_reader",
+      "catalog": "lakehouse",
+      "allow": "read-only"
+    }
+  ],
+  "schemas": [
+    {
+      "user": "fixture_writer",
+      "catalog": "lakehouse",
+      "owner": true
+    },
+    {
+      "user": "discovery_reader",
+      "catalog": "lakehouse",
+      "owner": false
+    }
+  ],
+  "tables": [
+    {
+      "user": "fixture_writer",
+      "catalog": "lakehouse",
+      "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]
+    },
+    {
+      "user": "discovery_reader",
+      "catalog": "lakehouse",
+      "privileges": ["SELECT"]
+    }
+  ],
+  "procedures": [],
+  "impersonation": []
+}

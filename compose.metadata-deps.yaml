@@ -1,0 +1,52 @@
+services:
+  metadata-db:
+    image: postgres:15.18@sha256:6eb0add3b77c081df18aa518ce43df58fdcc40f2e6d868a6fd08038dc7acd425
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${METADATA_DB_ADMIN_PASSWORD:?Set METADATA_DB_ADMIN_PASSWORD}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      METADATA_DB_PASSWORD: ${METADATA_DB_PASSWORD:?Set METADATA_DB_PASSWORD}
+    volumes:
+      - metadata-db-data:/var/lib/postgresql/data
+      - ./deploy/metadata-deps/init.sql:/docker-entrypoint-initdb.d/10-openmetadata.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$METADATA_DB_PASSWORD" psql --no-psqlrc --no-password
+          --host=127.0.0.1 --port=5432 --username=openmetadata --dbname=openmetadata
+          --set=ON_ERROR_STOP=1 --command='SELECT 1' >/dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  search:
+    image: opensearchproject/opensearch:3.4.0@sha256:1647ce2e07371f1ac8bbad28890a64ef77c5a694a61f656120f0ace09e66bf48
+    environment:
+      discovery.type: single-node
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "true"
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - search-data:/usr/share/opensearch/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          cluster_health="$$(curl --fail --silent --show-error --max-time 5
+          'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=3s')"
+          && printf '%s\n' "$$cluster_health" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"(yellow|green)"'
+          && printf '%s\n' "$$cluster_health" | grep -Eq '"timed_out"[[:space:]]*:[[:space:]]*false'
+      interval: 10s
+      timeout: 7s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  metadata-db-data:
+  search-data:

@@ -1,0 +1,24 @@
+services:
+  discovery-db:
+    image: postgres:17
+    entrypoint: ["/bin/bash", "/usr/local/bin/discovery-entrypoint.sh"]
+    command: ["postgres"]
+    environment:
+      DISCOVERY_DB_PASSWORD: ${DISCOVERY_DB_PASSWORD:?DISCOVERY_DB_PASSWORD is required}
+      POSTGRES_USER: discovery_bootstrap
+      POSTGRES_DB: postgres
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+    ports:
+      - "127.0.0.1:${DISCOVERY_DB_PORT:-55432}:5432"
+    volumes:
+      - discovery-db-data:/var/lib/postgresql/data
+      - ./deploy/discovery/entrypoint.sh:/usr/local/bin/discovery-entrypoint.sh:ro
+      - ./deploy/discovery/init-registry.sh:/docker-entrypoint-initdb.d/01-registry.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'PGPASSWORD="$$DISCOVERY_DB_PASSWORD" psql --no-password --host=127.0.0.1 --username=discovery --dbname=discovery --command="SELECT 1" >/dev/null 2>&1']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  discovery-db-data:

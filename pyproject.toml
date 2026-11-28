@@ -1,0 +1,50 @@
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[project]
+name = "discovery"
+version = "0.1.0"
+description = "Relation discovery for undocumented data lakes"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "pyiceberg[pyarrow]==0.12.0",
+    "pyarrow>=18,<26",
+    "trino==0.339.0",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "pydantic>=2,<3,!=2.4.0,!=2.4.1,!=2.12.0,!=2.12.1",
+    "pydantic-settings>=2,<3",
+    "SQLAlchemy>=2.0.18,<2.1",
+    "psycopg[binary]>=3.2,<4",
+    "alembic>=1.14,<2",
+    "httpx>=0.28,<1",
+    "sqlglot>=28,<29",
+    "rapidfuzz>=3,<4",
+    "tenacity>=9,<10",
+    "prometheus-client>=0.21,<1",
+    "structlog>=25,<27",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+    "hypothesis>=6,<7",
+    "ruff>=0.11,<1",
+    "mypy>=1.15,<2",
+]
+experiment = [
+    "numpy>=2,<3",
+    "scikit-learn>=1.6,<2",
+]
+
+[tool.ruff]
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.mypy]
+python_version = "3.13"
+files = ["src", "tests"]
+mypy_path = "src"
+check_untyped_defs = true

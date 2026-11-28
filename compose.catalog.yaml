@@ -1,0 +1,49 @@
+x-catalog-environment: &catalog-environment
+  LAKEKEEPER__PG_DATABASE_URL_READ: "postgresql://catalog:${CATALOG_DB_PASSWORD:?Set CATALOG_DB_PASSWORD in .env.catalog}@catalog-db:5432/catalog"
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: "postgresql://catalog:${CATALOG_DB_PASSWORD:?Set CATALOG_DB_PASSWORD in .env.catalog}@catalog-db:5432/catalog"
+  LAKEKEEPER__PG_ENCRYPTION_KEY: ${CATALOG_PG_ENCRYPTION_KEY:?Set CATALOG_PG_ENCRYPTION_KEY in .env.catalog}
+
+services:
+  catalog-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: catalog
+      POSTGRES_USER: catalog_admin
+      POSTGRES_PASSWORD: ${CATALOG_DB_ADMIN_PASSWORD:?Set CATALOG_DB_ADMIN_PASSWORD in .env.catalog}
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD:?Set CATALOG_DB_PASSWORD in .env.catalog}
+    volumes:
+      - catalog-db-data:/var/lib/postgresql/data
+      - ./deploy/catalog/init-catalog.sql:/docker-entrypoint-initdb.d/init-catalog.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  catalog-migrate:
+    image: quay.io/lakekeeper/catalog:v0.13.3
+    command: ["migrate"]
+    environment: *catalog-environment
+    restart: "no"
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.13.3
+    command: ["serve"]
+    environment: *catalog-environment
+    ports:
+      - "127.0.0.1:${LAKEKEEPER_PORT:-8181}:8181"
+    depends_on:
+      catalog-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 3s
+
+volumes:
+  catalog-db-data:

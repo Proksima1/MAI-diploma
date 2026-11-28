@@ -1,0 +1,23 @@
+services:
+  storage:
+    image: chrislusf/seaweedfs:4.36
+    entrypoint: ["/bin/sh", "/opt/storage/bootstrap.sh"]
+    environment:
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:?Set S3_ACCESS_KEY in .env.storage}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:?Set S3_SECRET_KEY in .env.storage}"
+      S3_READER_ACCESS_KEY: "${S3_READER_ACCESS_KEY:?Set S3_READER_ACCESS_KEY in .env.storage}"
+      S3_READER_SECRET_KEY: "${S3_READER_SECRET_KEY:?Set S3_READER_SECRET_KEY in .env.storage}"
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - storage-data:/data
+      - ./deploy/storage:/opt/storage:ro
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/opt/storage/bootstrap.sh", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+volumes:
+  storage-data:

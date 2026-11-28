@@ -1,0 +1,7 @@
+name: discovery
+include:
+  - compose.discovery.yaml
+  - compose.storage.yaml
+  - compose.catalog.yaml
+  - path: [compose.metadata-deps.yaml, compose.metadata.yaml]
+  - compose.trino.yaml
