@@ -35,6 +35,15 @@
       "privileges": ["SELECT"]
     }
   ],
+  "system_session_properties": [
+    {
+      "user": "^discovery_reader$",
+      "allow": false
+    },
+    {
+      "allow": true
+    }
+  ],
   "procedures": [],
   "impersonation": []
 }

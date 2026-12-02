@@ -3,8 +3,11 @@
 import asyncio
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 from http import HTTPStatus
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
@@ -13,11 +16,40 @@ import httpx
 from pydantic import StrictInt
 
 from discovery.contracts import TableIdentity, TableVersion
+from discovery.db.budgets import (
+    BudgetAdmission,
+    BudgetOutcome,
+    BudgetRepository,
+    CostObservation,
+    ExecutionAccounting,
+    validate_budget_estimate,
+)
+from discovery.db.jobs import JobLease
+from discovery.db.schema import BUDGET_DIMENSIONS
 
 _MAX_ROWS = 1000
 _MAX_SNAPSHOT_ID = 2**63 - 1
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ERROR_TOKEN = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
+_QUERY_ID = re.compile(r"[A-Za-z0-9_-]+")
+_TERMINAL_QUERY_STATES = ("FINISHED", "FAILED")
+_COST_METRICS = ("physical_input_bytes", "cpu_ms", "wall_ms")
+_DURATION = re.compile(r"([0-9]{1,24}(?:\.[0-9]{1,12})?)\s*(ns|us|ms|s|m|h|d)")
+_MILLISECONDS = {
+    "ns": Decimal("0.000001"),
+    "us": Decimal("0.001"),
+    "ms": Decimal(1),
+    "s": Decimal(1000),
+    "m": Decimal(60_000),
+    "h": Decimal(3_600_000),
+    "d": Decimal(86_400_000),
+}
+_DATA_SIZE = re.compile(r"([0-9]{1,24}(?:\.[0-9]{1,12})?)\s*(B|kB|MB|GB|TB|PB)")
+_DATA_SIZE_UNITS = ("B", "kB", "MB", "GB", "TB", "PB")
+_CLEANUP_TIMEOUT_S = 1.0
+_QUERY_DETAILS_TIMEOUT_S = 2.0
+_QUERY_DETAILS_POLL_S = 0.05
+_COST_WRITE_TIMEOUT_S = 5.0
 
 type QueryStatus = Literal[
     "succeeded",
@@ -96,6 +128,57 @@ class QueryResult:
     stats: QueryStats = field(default_factory=QueryStats)
     cancel_state: CancelState = "not_needed"
     error: QueryError | None = None
+
+
+@dataclass(frozen=True)
+class ValidationLimits:
+    scan_bytes: int
+    execution_ms: int
+    run_ms: int
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not int or value <= 0
+            for value in (self.scan_bytes, self.execution_ms, self.run_ms)
+        ):
+            raise ValueError("Trino validation limits must be positive integers")
+        if self.execution_ms > self.run_ms:
+            raise ValueError("Trino execution limit cannot exceed the run limit")
+
+    @classmethod
+    def from_config(cls, path: Path | str) -> Self:
+        """Load ceilings from the coordinator profile mounted by Compose."""
+        scan_key = "query.max-scan-physical-bytes"
+        execution_key = "query.max-execution-time"
+        run_key = "query.max-run-time"
+        keys = {scan_key, execution_key, run_key}
+        properties = {}
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            key = key.strip()
+            if key in keys:
+                if key in properties:
+                    raise ValueError(f"Duplicate Trino property: {key}")
+                properties[key] = value.strip()
+
+        missing = keys - properties.keys()
+        if missing:
+            raise ValueError(f"Missing Trino properties: {', '.join(sorted(missing))}")
+        scan = _DATA_SIZE.fullmatch(properties[scan_key])
+        execution = _duration_ms(properties[execution_key])
+        run = _duration_ms(properties[run_key])
+        if scan is None or execution is None or run is None:
+            raise ValueError("Invalid Trino scan or time limit")
+        scan_bytes = Decimal(scan[1]) * 1024 ** _DATA_SIZE_UNITS.index(scan[2])
+        return cls(int(scan_bytes), execution, run)
+
+
+@dataclass(frozen=True)
+class BudgetedQueryResult:
+    original_estimate: dict[str, int | None]
+    effective_estimate: dict[str, int | None] | None
+    admission: BudgetAdmission
+    query_result: QueryResult | None = None
 
 
 class _QueryFailure(Exception):
@@ -196,6 +279,56 @@ def _decode_stats(raw_stats: object, *, final: bool) -> QueryStats:
     )
 
 
+def _exact_bytes(value: object) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str):
+        match = re.fullmatch(r"([0-9]{1,20})\s*B?", value)
+        if match is not None:
+            return int(match[1])
+    return None
+
+
+def _duration_ms(value: object) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str):
+        match = _DURATION.fullmatch(value)
+        if match is not None:
+            millis = Decimal(match[1]) * _MILLISECONDS[match[2]]
+            return int(millis.to_integral_value(rounding=ROUND_HALF_UP))
+    return None
+
+
+def _query_cost_metrics(stats: QueryStats) -> dict[str, int | None]:
+    return dict(
+        zip(
+            _COST_METRICS,
+            (stats.physical_input_bytes, stats.cpu_time_millis, stats.wall_time_millis),
+            strict=True,
+        )
+    )
+
+
+def _query_details_cost(
+    raw: dict[str, Any],
+) -> tuple[bool, bool, dict[str, int | None]]:
+    terminal = raw.get("state") in _TERMINAL_QUERY_STATES
+    final = terminal and raw.get("finalQueryInfo") is True
+    stats = raw.get("queryStats")
+    if not isinstance(stats, dict):
+        return terminal, final, {}
+    return (
+        terminal,
+        final,
+        {
+            "physical_input_bytes": _exact_bytes(stats.get("physicalInputDataSize")),
+            "cpu_ms": _duration_ms(stats.get("totalCpuTime")),
+            "wall_ms": _duration_ms(stats.get("totalScheduledTime")),
+        },
+    )
+
+
 def _decode_query_error(raw_error: object, snapshot_id: int) -> _QueryFailure:
     if not isinstance(raw_error, dict):
         raise _invalid_protocol("Invalid Trino query error")
@@ -246,6 +379,8 @@ class _QueryState:
     stats: QueryStats = field(default_factory=QueryStats)
     submitted: bool = False
     terminal: bool = False
+    accounting: ExecutionAccounting | None = None
+    lower_bound: dict[str, int] = field(default_factory=dict)
 
     def consume_page(self, page: object, endpoint: httpx.URL) -> None:
         if not isinstance(page, dict):
@@ -255,6 +390,10 @@ class _QueryState:
             raise _invalid_protocol("Missing Trino query ID")
         if self.query_id is not None and query_id != self.query_id:
             raise _invalid_protocol("Trino query ID changed while fetching results")
+        if self.query_id is None and self.accounting is not None:
+            self.accounting.repository.bind_query(
+                self.accounting.reservation_id, query_id
+            )
         self.query_id = query_id
 
         next_uri = page.get("nextUri")
@@ -267,6 +406,8 @@ class _QueryState:
         raw_stats = page.get("stats")
         if raw_stats is not None:
             self.stats = _decode_stats(raw_stats, final=self.terminal)
+            if self.accounting is not None:
+                self.observe_lower_bound(_query_cost_metrics(self.stats))
         if page.get("error") is not None:
             raise _decode_query_error(
                 page["error"], self.action.target.version.snapshot_id
@@ -288,6 +429,11 @@ class _QueryState:
         self._append_rows(raw_rows)
         if self.terminal:
             self._validate_final_result()
+
+    def observe_lower_bound(self, metrics: dict[str, int | None]) -> None:
+        for key, value in metrics.items():
+            if value is not None:
+                self.lower_bound[key] = max(value, self.lower_bound.get(key, 0))
 
     @staticmethod
     def _validate_next_uri(raw_uri: object, endpoint: httpx.URL) -> httpx.URL:
@@ -421,6 +567,96 @@ class TrinoValidator:
         *,
         timeout_s: float,
         cancel: asyncio.Event | None = None,
+        accounting: ExecutionAccounting | None = None,
+    ) -> QueryResult:
+        state = _QueryState(action, accounting=accounting)
+        if accounting is not None:
+            accounting.begin("trino", "SELECT")
+        try:
+            result = await self._execute_query(action, state, timeout_s, cancel)
+            observation = (
+                await self._observe_query_cost(state, result)
+                if accounting is not None
+                else None
+            )
+        except asyncio.CancelledError as cancelled:
+            try:
+                cancel_state = await self._cancel_query(state)
+                if accounting is not None:
+                    observation = await self._observe_query_cost(
+                        state, state.result("cancelled", cancel_state=cancel_state)
+                    )
+                    await self._persist_query_cost(accounting, observation)
+            except Exception as error:
+                raise cancelled from error
+            raise
+        if accounting is not None and observation is not None:
+            await self._persist_query_cost(accounting, observation)
+        return result
+
+    async def execute_budgeted(
+        self,
+        action: ReadAction,
+        *,
+        repository: BudgetRepository,
+        action_key: str,
+        warehouse: str,
+        domain: str,
+        estimate: Mapping[str, int | None],
+        lease: JobLease,
+        limits: ValidationLimits,
+        timeout_s: float,
+        cancel: asyncio.Event | None = None,
+    ) -> BudgetedQueryResult:
+        """Reserve the configured Trino ceilings for one accounted SELECT."""
+        original = dict(estimate)
+        validate_budget_estimate(original)
+        repository.require_active_lease(lease)
+
+        scan, wall = original["physical_input_bytes"], original["wall_ms"]
+        if any(value is None for value in original.values()):
+            admission = repository.reserve(
+                action_key, warehouse, domain, "trino", original
+            )
+            return BudgetedQueryResult(original, None, admission)
+        if (scan is not None and scan > limits.scan_bytes) or (
+            wall is not None and wall > limits.run_ms
+        ):
+            admission = BudgetAdmission(
+                "deferred", original, "trino", reason="estimate_above_limit"
+            )
+            return BudgetedQueryResult(original, None, admission)
+
+        effective = dict(
+            original,
+            physical_input_bytes=limits.scan_bytes,
+            wall_ms=limits.run_ms,
+            query_count=1,
+            concurrency=1,
+        )
+        admission = repository.reserve(
+            action_key, warehouse, domain, "trino", effective
+        )
+        if admission.status == "deferred":
+            return BudgetedQueryResult(original, effective, admission)
+        if admission.reservation_id is None:
+            raise ValueError("Reserved admission requires a reservation ID")
+        query_result = await self.execute(
+            action,
+            timeout_s=timeout_s,
+            cancel=cancel,
+            accounting=ExecutionAccounting(
+                repository, admission.reservation_id, lease.job.id, lease.attempt_no
+            ),
+        )
+        return BudgetedQueryResult(original, effective, admission, query_result)
+
+    async def _execute_query(
+        self,
+        action: ReadAction,
+        state: _QueryState,
+        timeout_s: float,
+        cancel: asyncio.Event | None,
     ) -> QueryResult:
         try:
             sql = _render_sql(action, self._catalog)
@@ -437,7 +673,6 @@ class TrinoValidator:
         except ValueError as error:
             return QueryResult("invalid_request", action, error=QueryError(str(error)))
 
-        state = _QueryState(action)
         deadline = asyncio.get_running_loop().time() + timeout_s
         try:
             async with asyncio.timeout_at(deadline):
@@ -454,10 +689,6 @@ class TrinoValidator:
             return state.result(
                 failure.status, error=failure.error, cancel_state=cancel_state
             )
-        except asyncio.CancelledError:
-            await self._cancel_query(state)
-            raise
-
         return state.result("succeeded")
 
     async def _fetch_pages(
@@ -468,15 +699,27 @@ class TrinoValidator:
         cancel: asyncio.Event | None,
     ) -> None:
         self._check_read_budget(deadline, cancel)
-        state.submitted = True
         request = self._client.build_request(
             "POST",
             self._statement_uri,
             headers=self._headers,
             content=sql.encode("ascii"),
         )
+        state.submitted = True
         while True:
-            response = await self._send_request(request, cancel)
+            try:
+                response = await self._send_request(request, cancel)
+            except _QueryFailure as failure:
+                if (
+                    request.method == "POST"
+                    and failure.__cause__ is not None
+                    and isinstance(
+                        failure.__cause__,
+                        (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout),
+                    )
+                ):
+                    state.submitted = False
+                raise
             if response.status_code != HTTPStatus.OK:
                 raise _QueryFailure(
                     "transport_error",
@@ -495,7 +738,9 @@ class TrinoValidator:
             if state.next_uri is None:
                 return
             self._check_read_budget(deadline, cancel)
-            request = self._client.build_request("GET", state.next_uri)
+            request = self._client.build_request(
+                "GET", state.next_uri, headers=self._headers
+            )
 
     async def _send_request(
         self,
@@ -526,10 +771,10 @@ class TrinoValidator:
             if isinstance(outcome, Exception):
                 raise outcome
             return outcome
-        except httpx.HTTPError:
+        except httpx.HTTPError as error:
             raise _QueryFailure(
                 "transport_error", QueryError("Trino HTTP request failed")
-            ) from None
+            ) from error
 
     async def _request_outcome(
         self, request: httpx.Request
@@ -552,9 +797,104 @@ class TrinoValidator:
         if state.next_uri is None:
             return "unavailable"
         try:
-            cleanup_timeout_s = 1.0
-            async with asyncio.timeout(cleanup_timeout_s):
-                async with self._client.stream("DELETE", state.next_uri) as response:
+            async with asyncio.timeout(_CLEANUP_TIMEOUT_S):
+                async with self._client.stream(
+                    "DELETE", state.next_uri, headers=self._headers
+                ) as response:
                     return "acknowledged" if response.is_success else "unconfirmed"
         except (TimeoutError, httpx.HTTPError):
             return "unconfirmed"
+
+    async def _read_query_details(
+        self, state: _QueryState, *, wait_for_final: bool
+    ) -> tuple[bool, dict[str, int | None]]:
+        query_id = state.query_id
+        if query_id is None or _QUERY_ID.fullmatch(query_id) is None:
+            return False, {}
+        url = self._endpoint.copy_with(path=f"/v1/query/{query_id}")
+        terminal = False
+        try:
+            async with asyncio.timeout(_QUERY_DETAILS_TIMEOUT_S):
+                while True:
+                    response = await self._client.get(url, headers=self._headers)
+                    if response.status_code != HTTPStatus.OK:
+                        break
+                    raw = response.json()
+                    if not isinstance(raw, dict) or raw.get("queryId") != query_id:
+                        break
+                    detail_terminal, final, metrics = _query_details_cost(raw)
+                    terminal = terminal or detail_terminal
+                    state.observe_lower_bound(metrics)
+                    if final:
+                        return terminal, metrics
+                    if not wait_for_final:
+                        break
+                    await asyncio.sleep(_QUERY_DETAILS_POLL_S)
+        except (TimeoutError, httpx.HTTPError, ValueError):
+            pass
+        return terminal, {}
+
+    async def _observe_query_cost(
+        self, state: _QueryState, result: QueryResult
+    ) -> CostObservation:
+        outcome: BudgetOutcome = "failed"
+        actual: dict[str, int | None] = dict.fromkeys(BUDGET_DIMENSIONS, 0)
+        terminal = True
+        reason = None
+        if not state.submitted:
+            outcome = "not_started"
+        else:
+            if result.status == "succeeded":
+                outcome = "success"
+            elif result.status in ("cancelled", "timed_out"):
+                outcome = result.status
+            terminal = state.terminal or result.cancel_state == "acknowledged"
+            actual["query_count"] = 1 if state.query_id is not None else None
+            metrics = _query_cost_metrics(state.stats)
+            actual.update(
+                metrics if state.stats.final else dict.fromkeys(_COST_METRICS)
+            )
+            if state.query_id is None:
+                reason = "trino_submission_unconfirmed"
+            elif any(actual[key] is None for key in _COST_METRICS):
+                detail_terminal, final_metrics = await self._read_query_details(
+                    state, wait_for_final=result.cancel_state == "acknowledged"
+                )
+                terminal = terminal or detail_terminal
+                actual.update(
+                    {
+                        key: value
+                        for key, value in final_metrics.items()
+                        if value is not None
+                    }
+                )
+                if any(actual[key] is None for key in _COST_METRICS):
+                    reason = "trino_final_metrics_unavailable"
+        return CostObservation(
+            revision=1,
+            actual=actual,
+            outcome=outcome,
+            terminal=terminal,
+            incomplete_reason=reason,
+            lower_bound=state.lower_bound,
+        )
+
+    @staticmethod
+    async def _persist_query_cost(
+        accounting: ExecutionAccounting, observation: CostObservation
+    ) -> None:
+        async def persist() -> None:
+            async with asyncio.timeout(_COST_WRITE_TIMEOUT_S):
+                await asyncio.to_thread(accounting.record, observation)
+
+        # Once the observation has been handed off, cancellation must not race a
+        # second payload against the same revision.
+        write = asyncio.create_task(persist())
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError as cancelled:
+            try:
+                await asyncio.shield(write)
+            except Exception as error:
+                raise cancelled from error
+            raise

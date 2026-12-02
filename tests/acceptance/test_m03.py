@@ -95,7 +95,7 @@ def test_postgresql_registry_survives_restart(
         for key, value in os.environ.items()
         if not key.startswith(("COMPOSE_", "DISCOVERY_"))
     }
-    upgrade = [sys.executable, "-m", "alembic", "upgrade", "head"]
+    upgrade = [sys.executable, "-m", "alembic", "upgrade", REVISION]
 
     daemon = _run(["docker", "version", "--format", "{{.Server.Version}}"], env)
     server_version = daemon.stdout.strip()

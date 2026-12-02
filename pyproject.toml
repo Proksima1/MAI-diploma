@@ -20,6 +20,7 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "alembic>=1.14,<2",
     "httpx>=0.28,<1",
+    "botocore==1.44.23",
     "sqlglot>=28,<29",
     "rapidfuzz>=3,<4",
     "tenacity>=9,<10",

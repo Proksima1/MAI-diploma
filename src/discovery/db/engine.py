@@ -12,7 +12,7 @@ _DATABASE_URL_ENV = "DISCOVERY_DATABASE_URL"
 _DRIVER = "postgresql+psycopg"
 
 
-def create_discovery_engine() -> Engine:
+def create_discovery_engine(*, probe_timeouts: bool = False) -> Engine:
     """Build a lazy engine using the platform database URL."""
     database_url = os.environ.get(_DATABASE_URL_ENV)
     if database_url is None or database_url.strip() == "":
@@ -42,7 +42,19 @@ def create_discovery_engine() -> Engine:
             f"{_DATABASE_URL_ENV} requires connection details in the URL authority and path"
         )
 
-    engine = create_engine(url, hide_parameters=True)
+    if probe_timeouts:
+        engine = create_engine(
+            url,
+            hide_parameters=True,
+            pool_pre_ping=True,
+            pool_timeout=3,
+            connect_args={
+                "connect_timeout": 3,
+                "options": f"{url.query.get('options', '')} -c statement_timeout=3000",
+            },
+        )
+    else:
+        engine = create_engine(url, hide_parameters=True)
     event.listen(engine, "do_connect", _connect_without_credentials_in_errors)
     return engine
 

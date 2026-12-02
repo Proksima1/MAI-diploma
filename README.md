@@ -187,3 +187,170 @@ DISCOVERY_ACCEPTANCE=1 python -m pytest -q tests/acceptance/test_m08.py
 Вторая команда проверяет чтение Lakekeeper и сверяет результат с исходным
 metadata JSON в S3. Отчёт формируется в
 `../artifacts/acceptance/M08/report.json`.
+
+## Discovery API (M15)
+
+Запустите PostgreSQL и примените миграции по [инструкции M03](deploy/discovery/README.md).
+Из того же Python-окружения с заданным `DISCOVERY_DATABASE_URL` запустите
+отдельный процесс API.
+
+```bash
+python -m uvicorn discovery.api:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+Uvicorn запускается с `--no-access-log`, чтобы его журнал доступа не
+дублировал запросы и не записывал query string. Журнал приложения содержит
+метод, путь, статус и идентификатор из заголовка ответа `X-Request-ID`.
+
+`GET /health/live` проверяет доступность процесса, `GET /health/ready`
+выполняет `SELECT 1` прикладной ролью и возвращает 503 при недоступности
+базы. Swagger UI доступен по `/docs`, схема по `/openapi.json`.
+
+Для локальной проверки RBAC задайте два разных случайных значения в
+`DISCOVERY_API_ADMIN_TOKEN` и `DISCOVERY_API_READER_TOKEN`. Пустое значение
+отключает соответствующий токен. Установите
+`DISCOVERY_API_ENABLE_ACCEPTANCE_ROUTE=1` и перезапустите API, чтобы включить
+`POST /v1/_acceptance/admin-check`. Передайте токен в заголовке
+`Authorization: Bearer <token>`. Ответы для администратора, клиента с
+токеном чтения и клиента без действительного токена имеют статусы
+204, 403 и 401 соответственно.
+
+### Бюджеты Discovery (M18)
+
+Примените миграции командой `python -m alembic upgrade head`, задайте
+`DISCOVERY_API_ADMIN_TOKEN` и запустите API указанной выше командой.
+Для обоих маршрутов передавайте заголовок `Authorization: Bearer <token>`
+с токеном администратора.
+
+- `PUT /v1/budgets/{id}` задаёт политику с постоянным ID. Тело запроса
+  содержит `warehouse`, `domain` (или `null` для политики всего warehouse)
+  и объект `limits` с целыми неотрицательными значениями
+  `physical_input_bytes`, `cpu_ms`, `wall_ms`, `query_count`, `concurrency`,
+  `metadata_bytes` и `metadata_requests`. При обновлении передайте весь
+  вектор лимитов с прежними `warehouse` и `domain`.
+- `GET /v1/budgets?limit=100&offset=0` возвращает политики в порядке ID,
+  лимиты и остатки текущего часового окна UTC, отдельно показывая резервы,
+  расход и число активных слотов.
+
+Для допуска одной попытки настройте политику всего warehouse и политику
+его домена. Перед откатом миграции выгрузите бюджетные данные, так как
+откат удаляет таблицы бюджетов.
+
+### Реестр доменов Discovery (M22)
+
+Подготовьте PostgreSQL по [инструкции M03](deploy/discovery/README.md), примените
+`python -m alembic upgrade head` и запустите API командой из раздела M15.
+Задайте `DISCOVERY_API_ADMIN_TOKEN` и `DISCOVERY_API_READER_TOKEN`. Передавайте
+токен в заголовке `Authorization: Bearer <token>`. Обе роли могут читать
+снимки и классифицировать пары, публиковать снимки может администратор.
+
+Перед публикацией зарегистрируйте каждый каталог в реестре M03. Для этого в
+том же Python-окружении с заданным `DISCOVERY_DATABASE_URL` выполните, подставив
+идентификатор и имя своего каталога:
+
+```bash
+python - <<'PYTHON'
+from discovery.db import AssetRepository, create_discovery_engine
+
+engine = create_discovery_engine()
+try:
+    AssetRepository(engine).register_catalog("lakehouse", "Lakehouse")
+finally:
+    engine.dispose()
+PYTHON
+```
+
+`GET /v1/domains` возвращает текущий снимок, а параметр `revision` выбирает
+исторический. Начальная ревизия `0` содержит три пустых списка.
+Для публикации отправьте полный снимок на `PUT /v1/domains` и укажите в
+`expected_revision` номер текущей ревизии. Пример первой публикации:
+
+```json
+{
+  "expected_revision": 0,
+  "domains": ["sales"],
+  "mappings": [
+    {"catalog_id": "lakehouse", "namespace": ["business", "sales"], "domain_id": "sales"}
+  ],
+  "scope": [
+    {"catalog_id": "lakehouse", "namespace": ["business", "sales"]},
+    {"catalog_id": "lakehouse", "namespace": ["business", "support"]}
+  ]
+}
+```
+
+Идентичность namespace определяется каталогом и полным массивом компонентов.
+`["business", "sales"]` и `["business.sales"]` обозначают разные namespace.
+Список `scope` задаёт область обнаружения независимо от сопоставлений доменам.
+При ответе 409 прочитайте текущую конфигурацию и учтите её перед повторной
+публикацией.
+
+Для классификации отправьте на `POST /v1/domains/classify` объекты `left` и
+`right` с полями `catalog_id` и `namespace`. Добавьте `revision` для
+повторения классификации на историческом снимке. Ответ содержит оба домена
+и классификацию `intra_domain`, `inter_domain` или `unknown`. `in_scope`
+равно `true`, если в область включены оба namespace.
+
+Восстановление прежней конфигурации выполняется новой публикацией её
+`domains`, `mappings` и `scope` с текущим `expected_revision`. Перед
+откатом миграции сохраните историю, поскольку downgrade удаляет таблицы M22.
+
+### Worker очереди Discovery (M17)
+
+Примените миграции командой `python -m alembic upgrade head`. Задайте
+`DISCOVERY_DATABASE_URL` и настройки Lakekeeper и S3 reader, описанные в M08.
+Запустите отдельный процесс:
+
+```bash
+python -m discovery worker --poll-interval 1 --lease-duration 30 \
+  --heartbeat-interval 10 --shutdown-grace-period 15
+```
+
+Все интервалы указаны в секундах. Период heartbeat должен быть меньше срока
+lease. На каждый процесс приходится одна активная попытка.
+
+Создайте задание через `JobRepository.enqueue` с типом `read_table_version`,
+payload `{"catalog_id":"lakehouse","identifier":["demo","events"]}` и
+`target_version=None`. Worker записывает `table_identity` и `table_version`
+текущей версии `main` в результат попытки. При временной недоступности каталога
+очередь повторяет попытку через 1 и 2 секунды, всего до трёх попыток.
+
+По SIGTERM или SIGINT worker прекращает брать новые задания и продлевает
+lease активной попытки до её завершения или истечения периода ожидания.
+Если worker прервал ожидание, очередь обработает незавершённое задание
+после истечения lease с учётом лимита попыток.
+
+### Профиль закреплённой версии Iceberg (M21)
+
+Примените `python -m alembic upgrade head` и настройте политики бюджета
+warehouse и домена по M18. Создайте отдельное задание `collect_table_profile`
+через `JobRepository.enqueue`. В `payload.table_identity` передайте
+`TableIdentity` из M08, а в `target_version` — соответствующую
+`TableVersion` целиком. Используйте новый ключ идемпотентности для нового
+сбора той же версии.
+
+Обработчик профилей получает lease через `JobRepository.claim`, поддерживает
+heartbeat и вызывает `await collector.collect(lease=lease, warehouse=warehouse,
+domain=domain)`. Соберите `discovery.profiles.ProfileCollector` из
+`BudgetRepository`, открытого `AccountedS3Reader`, `ProfileRepository(engine)`
+и `ProfileCache()`. Вызывающий обработчик управляет повторными попытками при
+ошибках чтения и декодирования. Запускайте его с очередью, в которой он
+обрабатывает задания профилирования.
+
+Каждый холодный GET читает один объект Iceberg (metadata JSON, manifest list
+или manifest) и учитывается в M19. Бюджетный резерв включает один запрос,
+размер manifest из списка либо 64 MiB для остальных объектов и до 30 секунд
+чтения. Кэш переиспользует неизменяемые объекты при следующих вызовах с тем же
+reader и warehouse. Отказ бюджета записывает результат `deferred` с
+причиной в `job_attempts.result`.
+
+Для завершённого сбора `file_metrics`, `column_profiles` и результат попытки
+сохраняются в одной транзакции. Обе таблицы используют полный pin
+(`table_identity` и `table_version`). Ключи карт файловых метрик —
+десятичные Iceberg field IDs. Сырые байты границ сохраняются в Base64.
+Числа строк по активным data-файлам описывают физическое состояние. При
+наличии position или equality deletes число живых строк неизвестно.
+`column_profiles.metrics` указывает область, качество и покрытие отдельно
+для каждой метрики. Нижняя и верхняя границы агрегируются независимо и имеют
+качество `conservative` при полном покрытии. Для двоичных границ значение
+агрегата представлено в Base64, для decimal — строкой.

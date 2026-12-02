@@ -7,6 +7,9 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
+      - "${TRINO_CONFIG_FILE:-./deploy/trino/config.properties}:/etc/trino/config.properties:ro"
+      - ./deploy/trino/resource-groups.properties:/etc/trino/resource-groups.properties:ro
+      - ./deploy/trino/resource-groups.json:/etc/trino/resource-groups.json:ro
       - ./deploy/trino/catalog/lakehouse.properties:/etc/trino/catalog/lakehouse.properties:ro
       - ./deploy/trino/access-control.properties:/etc/trino/access-control.properties:ro
       - ./deploy/trino/rules.json:/etc/trino/rules.json:ro

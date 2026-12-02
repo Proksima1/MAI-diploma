@@ -6,7 +6,10 @@ import os
 import re
 from importlib.metadata import version
 
+from discovery.db.engine import create_discovery_engine
+from discovery.db.jobs import JobRepository
 from discovery.fixtures import FixtureError, write_fixtures
+from discovery.worker import WorkerSettings, run_worker
 
 DATABASE_URL_VARIABLE = "DISCOVERY_DATABASE_URL"
 
@@ -31,7 +34,34 @@ def main() -> int:
     fixtures.add_argument("--prefix", required=True)
     fixtures.add_argument("--seed", type=_parse_seed, required=True)
     fixtures.add_argument("--reset", action="store_true")
+    worker = commands.add_parser("worker", help="process Discovery jobs")
+    defaults = WorkerSettings()
+    worker.add_argument("--poll-interval", type=float, default=defaults.poll_interval)
+    worker.add_argument("--lease-duration", type=float, default=defaults.lease_duration)
+    worker.add_argument(
+        "--heartbeat-interval", type=float, default=defaults.heartbeat_interval
+    )
+    worker.add_argument(
+        "--shutdown-grace-period", type=float, default=defaults.shutdown_grace_period
+    )
     args = parser.parse_args()
+
+    if args.command == "worker":
+        try:
+            settings = WorkerSettings(
+                poll_interval=args.poll_interval,
+                lease_duration=args.lease_duration,
+                heartbeat_interval=args.heartbeat_interval,
+                shutdown_grace_period=args.shutdown_grace_period,
+            )
+            engine = create_discovery_engine()
+        except ValueError as exc:
+            worker.error(str(exc))
+        try:
+            run_worker(JobRepository(engine), settings)
+        finally:
+            engine.dispose()
+        return 0
 
     if args.command == "fixtures":
         try:

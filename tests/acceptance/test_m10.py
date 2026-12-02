@@ -225,7 +225,9 @@ def live_stack(evidence, monkeypatch, host_rest_catalog):
                         schema=namespace,
                         request_timeout=10,
                         max_attempts=1,
-                        session_properties={"query_max_run_time": "30s"},
+                        session_properties={"query_max_run_time": "30s"}
+                        if user == WRITER
+                        else None,
                     )
                 )
             )

@@ -174,7 +174,7 @@ def test_alembic_generates_registry_ddl_without_database_connection() -> None:
     env = {**os.environ, DATABASE_URL_VAR: DATABASE_URL}
 
     migration = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head", "--sql"],
+        [sys.executable, "-m", "alembic", "upgrade", "0001_registry", "--sql"],
         cwd=ROOT,
         env=env,
         capture_output=True,

@@ -56,6 +56,26 @@ trino_compose exec -T trino trino --server http://localhost:8080 \
 
 Штатный `/usr/lib/trino/bin/health-check` образа проверяет `/v1/info`: контейнер становится `healthy` только после завершения startup, когда `starting` равен `false`. Ошибка запроса или отсутствие этого флага оставляет проверку неуспешной; Docker ограничивает её выполнение таймаутом 5 секунд. SQL и приёмочный сценарий проверяют доступ к Lakekeeper и чтение и запись в SeaweedFS.
 
+## Ограничения проверок
+
+Trino направляет запросы `discovery_reader` в группу `validation` по имени SQL-пользователя. Группа допускает один выполняемый и один ожидающий запрос. Следующий запрос получает `QUERY_QUEUE_FULL`. Для `fixture_writer` действует группа `writer` со своей очередью. Reader может смотреть свойства сессии, а изменение системных свойств запрещено, в том числе в заголовках HTTP-запроса.
+
+Compose монтирует [штатный профиль](config.properties) или файл из `TRINO_CONFIG_FILE`. Профили задают лимиты физического чтения, выполнения, полного времени с очередью и памяти запроса. Лимит физического чтения действует на весь координатор. Для M20 переключите только Trino, сохранив текущее имя Compose-проекта.
+
+```bash
+export TRINO_CONFIG_FILE=./deploy/trino/config-m20.properties
+trino_compose up -d --no-deps --force-recreate --wait --wait-timeout 180 trino
+```
+
+Перед запуском регрессионных сценариев верните штатный профиль.
+
+```bash
+unset TRINO_CONFIG_FILE
+trino_compose up -d --no-deps --force-recreate --wait --wait-timeout 180 trino
+```
+
+Клиент загружает потолки из того же файла командой `ValidationLimits.from_config(path)` и передаёт их в `TrinoValidator.execute_budgeted`. Метод резервирует полные лимиты scan и run для одного `SELECT` и передаёт допущенный запрос на учёт M19. Для проверки серверной остановки задайте клиентский таймаут с запасом относительно `run_ms`. Превышение движкового лимита можно измерить в Query Details по `physicalInputDataSize`, `executionTime` и `elapsedTime`. Ledger сохраняет расходы и превышения относительно резерва в единицах M19.
+
 ## Приёмка и очистка
 
 ```bash
