@@ -14,9 +14,19 @@ from uuid import uuid4
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from sqlalchemy.engine import Engine
 
+from discovery import l0, l1
 from discovery.contracts import TableIdentity, TableVersion
-from discovery.db.jobs import Job, JobLease, JobRepository, JsonValue, LeaseLostError
+from discovery.db.jobs import (
+    InvalidJobError,
+    Job,
+    JobLease,
+    JobPublication,
+    JobRepository,
+    JsonObject,
+    LeaseLostError,
+)
 from discovery.iceberg import (
     IcebergCatalogUnavailable,
     IcebergMetadataAdapter,
@@ -28,10 +38,6 @@ _CATALOG_ID = "lakehouse"
 _MAX_ATTEMPTS = 3
 _SIGNAL_CHECK_INTERVAL = 0.1
 _logger = structlog.get_logger(__name__)
-
-
-class InvalidJobError(ValueError):
-    """The job type or inputs do not identify a supported operation."""
 
 
 class _ReadTablePayload(BaseModel):
@@ -91,7 +97,7 @@ def dispatch_job(
     connect: Callable[[], IcebergMetadataAdapter],
     *,
     catalog_id: str = _CATALOG_ID,
-) -> dict[str, JsonValue]:
+) -> JsonObject:
     """Read the current main version of one Iceberg table."""
     if job.job_type != "read_table_version":
         raise InvalidJobError("unknown_job_type")
@@ -121,32 +127,47 @@ def dispatch_job(
     }
 
 
-def _read_in_background(
-    job: Job, connect: Callable[[], IcebergMetadataAdapter]
-) -> tuple[Thread, Future[dict[str, JsonValue]]]:
-    result: Future[dict[str, JsonValue]] = Future()
+type _PreparedJob = JsonObject | JobPublication
 
-    def read() -> None:
+
+def _compute_in_background(
+    engine: Engine, job: Job, connect: Callable[[], IcebergMetadataAdapter]
+) -> tuple[Thread, Future[_PreparedJob]]:
+    result: Future[_PreparedJob] = Future()
+
+    def compute() -> None:
         try:
-            result.set_result(dispatch_job(job, connect))
+            if job.job_type == l0.JOB_TYPE:
+                prepared: _PreparedJob = l0.prepare_l0_job(engine, job)
+            elif job.job_type == l1.JOB_TYPE:
+                prepared = l1.prepare_l1_job(engine, job)
+            else:
+                prepared = dispatch_job(job, connect)
+            result.set_result(prepared)
         except BaseException as error:  # noqa: BLE001 - forward to the waiting thread
             result.set_exception(error)
 
-    # A REST call can outlive the shutdown deadline. Only the worker loop
-    # updates the queue, so this thread can be abandoned without late writes.
-    thread = Thread(target=read, daemon=True)
+    # Computation can outlive shutdown. Only the worker loop publishes and
+    # updates the queue, so abandoning this thread cannot leave late writes.
+    thread = Thread(target=compute, daemon=True)
     thread.start()
     return thread, result
 
 
 def _finish(
-    repository: JobRepository, lease: JobLease, result: Future[dict[str, JsonValue]]
+    repository: JobRepository, lease: JobLease, result: Future[_PreparedJob]
 ) -> None:
     log = _logger.bind(
         job_id=str(lease.job.id), owner=lease.owner, attempt_no=lease.attempt_no
     )
     try:
         value = result.result()
+        if callable(value):
+            repository.complete_publication(lease, value)
+        else:
+            repository.complete(lease, result=value)
+    except LeaseLostError:
+        raise
     except IcebergCatalogUnavailable:
         error = "iceberg_catalog_unavailable"
         job = repository.retry(
@@ -166,7 +187,6 @@ def _finish(
     except Exception:  # noqa: BLE001 - persist a safe terminal failure
         error_code = "job_execution_failed"
     else:
-        repository.complete(lease, result=value)
         log.info("worker.attempt.succeeded")
         return
 
@@ -181,7 +201,7 @@ def _run_attempt(
     shutdown_deadline: Callable[[], float | None],
     connect: Callable[[], IcebergMetadataAdapter],
 ) -> None:
-    thread, result = _read_in_background(lease.job, connect)
+    thread, result = _compute_in_background(repository.engine, lease.job, connect)
     next_heartbeat = monotonic() + settings.heartbeat_interval
     lease_lost = False
     while True:

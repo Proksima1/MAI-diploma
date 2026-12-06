@@ -166,7 +166,7 @@ class IcebergMetadataAdapter:
         current_snapshot_id = metadata.current_snapshot_id
         if current_snapshot_id == _NO_CURRENT_SNAPSHOT:
             current_snapshot_id = None
-        return {
+        result: JsonObject = {
             "catalog_id": self._catalog_id,
             "identifier": list(identifier),
             "table_uuid": str(metadata.table_uuid),
@@ -179,6 +179,10 @@ class IcebergMetadataAdapter:
             "refs": _serialize_refs(metadata),
             "snapshots": _serialize_snapshots(metadata),
         }
+        comment = getattr(metadata, "properties", {}).get("comment")
+        if isinstance(comment, str) and comment.strip():
+            result["table_comment"] = comment
+        return result
 
     def list_refs(self, identifier: Identifier) -> JsonObject:
         table = self._load_table(identifier, operation="list_refs")

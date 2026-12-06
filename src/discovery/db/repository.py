@@ -1,10 +1,11 @@
 """Persistence operations for the Discovery catalog and asset registry."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 from discovery.contracts import CatalogId, TableIdentity
 from discovery.db.schema import assets, catalogs
@@ -20,16 +21,22 @@ class AssetRepository:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
 
-    def register_catalog(self, catalog_id: CatalogId, name: str) -> None:
+    def register_catalog(
+        self, catalog_id: CatalogId, name: str, *, connection: Connection | None = None
+    ) -> None:
         statement = (
             insert(catalogs)
             .values(catalog_id=catalog_id, name=name)
             .on_conflict_do_nothing(index_elements=[catalogs.c.catalog_id])
         )
-        with self._engine.begin() as connection:
-            connection.execute(statement)
+        with (
+            self._engine.begin() if connection is None else nullcontext(connection)
+        ) as conn:
+            conn.execute(statement)
 
-    def register_asset(self, identity: TableIdentity, fqn: str) -> None:
+    def register_asset(
+        self, identity: TableIdentity, fqn: str, *, connection: Connection | None = None
+    ) -> None:
         statement = (
             insert(assets)
             .values(
@@ -39,8 +46,10 @@ class AssetRepository:
                 index_elements=[assets.c.catalog_id, assets.c.table_uuid]
             )
         )
-        with self._engine.begin() as connection:
-            connection.execute(statement)
+        with (
+            self._engine.begin() if connection is None else nullcontext(connection)
+        ) as conn:
+            conn.execute(statement)
 
     def get_asset(self, identity: TableIdentity) -> Asset | None:
         statement = select(assets.c.fqn).where(

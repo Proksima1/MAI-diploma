@@ -1,5 +1,7 @@
 """Transactional persistence for the domain registry."""
 
+from contextlib import nullcontext
+
 from sqlalchemy import insert, select, tuple_, update
 from sqlalchemy.engine import Connection, Engine
 
@@ -37,15 +39,19 @@ class DomainRegistryRepository:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
 
-    def get_snapshot(self, revision: int | None = None) -> DomainSnapshot:
-        with self._engine.connect() as connection:
-            revision = self._resolve_revision(connection, revision)
-            domain_ids = connection.scalars(
+    def get_snapshot(
+        self, revision: int | None = None, *, connection: Connection | None = None
+    ) -> DomainSnapshot:
+        with (
+            self._engine.connect() if connection is None else nullcontext(connection)
+        ) as active_connection:
+            revision = self._resolve_revision(active_connection, revision)
+            domain_ids = active_connection.scalars(
                 select(domains.c.domain_id)
                 .where(domains.c.revision == revision)
                 .order_by(domains.c.position)
             ).all()
-            mappings = connection.execute(
+            mappings = active_connection.execute(
                 select(
                     namespace_domain_mappings.c.catalog_id,
                     namespace_domain_mappings.c.namespace,
@@ -54,7 +60,7 @@ class DomainRegistryRepository:
                 .where(namespace_domain_mappings.c.revision == revision)
                 .order_by(namespace_domain_mappings.c.position)
             )
-            scope = connection.execute(
+            scope = active_connection.execute(
                 select(
                     domain_discovery_scope.c.catalog_id,
                     domain_discovery_scope.c.namespace,

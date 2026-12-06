@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Double,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -338,4 +339,249 @@ domain_discovery_scope = Table(
     Column("catalog_id", String, ForeignKey("catalogs.catalog_id"), primary_key=True),
     Column("namespace", ARRAY(Text), primary_key=True),
     Column("position", Integer, nullable=False),
+)
+
+
+hypotheses = Table(
+    "hypotheses",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("relation_type", Text, nullable=False),
+    Column("left_catalog_id", Text, nullable=False),
+    Column("left_table_uuid", Uuid, nullable=False),
+    Column("left_field_id", Integer, nullable=False),
+    Column("right_catalog_id", Text, nullable=False),
+    Column("right_table_uuid", Uuid, nullable=False),
+    Column("right_field_id", Integer, nullable=False),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.clock_timestamp(),
+    ),
+    ForeignKeyConstraint(
+        ["left_catalog_id", "left_table_uuid"],
+        ["assets.catalog_id", "assets.table_uuid"],
+    ),
+    ForeignKeyConstraint(
+        ["right_catalog_id", "right_table_uuid"],
+        ["assets.catalog_id", "assets.table_uuid"],
+    ),
+    UniqueConstraint(
+        "relation_type",
+        "left_catalog_id",
+        "left_table_uuid",
+        "left_field_id",
+        "right_catalog_id",
+        "right_table_uuid",
+        "right_field_id",
+        name="uq_hypotheses_relation",
+    ),
+    CheckConstraint(
+        "relation_type IN ('join_candidate', 'inclusion_dependency', 'foreign_key_candidate')",
+        name="ck_hypotheses_relation_type",
+    ),
+    CheckConstraint(
+        "left_field_id > 0 AND right_field_id > 0",
+        name="ck_hypotheses_positive_field_ids",
+    ),
+    CheckConstraint(
+        """(left_catalog_id COLLATE "C", left_table_uuid, left_field_id)
+           <> (right_catalog_id COLLATE "C", right_table_uuid, right_field_id)""",
+        name="ck_hypotheses_distinct_endpoints",
+    ),
+    CheckConstraint(
+        """relation_type <> 'join_candidate' OR
+           (left_catalog_id COLLATE "C", left_table_uuid, left_field_id)
+           < (right_catalog_id COLLATE "C", right_table_uuid, right_field_id)""",
+        name="ck_hypotheses_join_order",
+    ),
+)
+
+hypothesis_revisions = Table(
+    "hypothesis_revisions",
+    metadata,
+    Column("hypothesis_id", Uuid, ForeignKey("hypotheses.id"), primary_key=True),
+    Column("revision", BigInteger, primary_key=True),
+    Column("operation_id", Uuid, nullable=False),
+    Column(
+        "domain_config_revision",
+        BigInteger,
+        ForeignKey("domain_config_revisions.revision"),
+        nullable=False,
+    ),
+    Column("verification_state", Text, nullable=False),
+    Column("freshness", Text, nullable=False),
+    Column("review_state", Text, nullable=False),
+    Column("scope", Text, nullable=False),
+    Column("verification_level", Integer, nullable=False),
+    Column("score", Double),
+    Column("model_version", Text),
+    Column("feature_schema_version", Text),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.clock_timestamp(),
+    ),
+    UniqueConstraint(
+        "hypothesis_id", "operation_id", name="uq_hypothesis_revisions_operation"
+    ),
+    CheckConstraint("revision > 0", name="ck_hypothesis_revisions_revision"),
+    CheckConstraint(
+        "verification_state IN ('proposed', 'validating', 'supported', 'refuted', 'inconclusive')",
+        name="ck_hypothesis_revisions_verification_state",
+    ),
+    CheckConstraint(
+        "freshness IN ('fresh', 'stale', 'orphaned')",
+        name="ck_hypothesis_revisions_freshness",
+    ),
+    CheckConstraint(
+        "review_state IN ('unreviewed', 'approved', 'rejected')",
+        name="ck_hypothesis_revisions_review_state",
+    ),
+    CheckConstraint(
+        "scope IN ('metadata', 'sample', 'full')", name="ck_hypothesis_revisions_scope"
+    ),
+    CheckConstraint(
+        "verification_level BETWEEN 0 AND 4",
+        name="ck_hypothesis_revisions_verification_level",
+    ),
+    CheckConstraint(
+        "score IS NULL OR (score BETWEEN 0 AND 1 AND model_version IS NOT NULL"
+        " AND feature_schema_version IS NOT NULL)",
+        name="ck_hypothesis_revisions_score",
+    ),
+)
+
+hypothesis_dependencies = Table(
+    "hypothesis_dependencies",
+    metadata,
+    Column("hypothesis_id", Uuid, primary_key=True),
+    Column("revision", BigInteger, primary_key=True),
+    Column("side", Text, primary_key=True),
+    Column("table_identity", JSONB, nullable=False),
+    Column("table_version", JSONB, nullable=False),
+    Column("field_id", Integer, nullable=False),
+    Column("profile_field_id", Integer),
+    Column("domain_config_revision", BigInteger, nullable=False),
+    Column("domain_id", Text),
+    ForeignKeyConstraint(
+        ["hypothesis_id", "revision"],
+        ["hypothesis_revisions.hypothesis_id", "hypothesis_revisions.revision"],
+    ),
+    ForeignKeyConstraint(
+        ["table_identity", "table_version", "profile_field_id"],
+        [
+            "column_profiles.table_identity",
+            "column_profiles.table_version",
+            "column_profiles.field_id",
+        ],
+    ),
+    ForeignKeyConstraint(
+        ["domain_config_revision", "domain_id"],
+        ["domains.revision", "domains.domain_id"],
+    ),
+    CheckConstraint(
+        "side IN ('left', 'right')", name="ck_hypothesis_dependencies_side"
+    ),
+    CheckConstraint("field_id > 0", name="ck_hypothesis_dependencies_field_id"),
+    CheckConstraint(
+        "profile_field_id = field_id",
+        name="ck_hypothesis_dependencies_profile_field_id",
+    ),
+)
+Index(
+    "ix_hypothesis_dependencies_endpoint",
+    hypothesis_dependencies.c.table_identity,
+    hypothesis_dependencies.c.field_id,
+)
+
+validation_runs = Table(
+    "validation_runs",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("hypothesis_id", Uuid, nullable=False),
+    Column("revision", BigInteger, nullable=False),
+    Column("method", Text, nullable=False),
+    Column("parameters", JSONB, nullable=False),
+    Column("measurements", JSONB, nullable=False),
+    Column("limitations", JSONB, nullable=False),
+    Column("query_id", Text),
+    Column("actual_cost", JSONB, nullable=False),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.clock_timestamp(),
+    ),
+    Column("job_id", Uuid),
+    Column("attempt_no", Integer),
+    ForeignKeyConstraint(
+        ["hypothesis_id", "revision"],
+        ["hypothesis_revisions.hypothesis_id", "hypothesis_revisions.revision"],
+    ),
+    UniqueConstraint("hypothesis_id", "revision", name="uq_validation_runs_revision"),
+    ForeignKeyConstraint(
+        ["job_id", "attempt_no"],
+        ["job_attempts.job_id", "job_attempts.attempt_no"],
+        match="FULL",
+    ),
+)
+
+evidence = Table(
+    "evidence",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("run_id", Uuid, ForeignKey("validation_runs.id"), nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("payload", JSONB, nullable=False),
+    Column(
+        "created_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.clock_timestamp(),
+    ),
+)
+Index("ix_evidence_run_id", evidence.c.run_id)
+
+
+table_metadata = Table(
+    "table_metadata",
+    metadata,
+    Column("catalog_id", String, primary_key=True),
+    Column("table_uuid", Uuid, primary_key=True),
+    Column("table_version", JSONB, primary_key=True),
+    Column("namespace", ARRAY(Text), nullable=False),
+    Column("table_name", Text, nullable=False),
+    Column("description", Text),
+    Column("fields", JSONB, nullable=False),
+    ForeignKeyConstraint(
+        ["catalog_id", "table_uuid"], ["assets.catalog_id", "assets.table_uuid"]
+    ),
+)
+
+
+table_metadata_heads = Table(
+    "table_metadata_heads",
+    metadata,
+    Column("catalog_id", String, primary_key=True),
+    Column("table_uuid", Uuid, primary_key=True),
+    Column("table_version", JSONB, nullable=False),
+    ForeignKeyConstraint(
+        ["catalog_id", "table_uuid", "table_version"],
+        [
+            "table_metadata.catalog_id",
+            "table_metadata.table_uuid",
+            "table_metadata.table_version",
+        ],
+    ),
+)
+
+l0_operations = Table(
+    "l0_operations",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("inputs", JSONB, nullable=False),
+    Column("result", JSONB(none_as_null=True)),
 )

@@ -354,3 +354,269 @@ reader и warehouse. Отказ бюджета записывает резуль
 для каждой метрики. Нижняя и верхняя границы агрегируются независимо и имеют
 качество `conservative` при полном покрытии. Для двоичных границ значение
 агрегата представлено в Base64, для decimal — строкой.
+
+### Структурные кандидаты L0 (M24)
+
+Примените `python -m alembic upgrade head`. Передайте адаптеру Iceberg
+разрешённые идентификаторы таблиц через `prepare_tables`. Он регистрирует
+таблицы в discovery DB и возвращает закреплённые версии. Каждый идентификатор
+состоит из компонентов namespace и имени таблицы. При подготовке читаются
+метаданные Iceberg. Версия сохраняет схему верхнего уровня и комментарий
+таблицы при наличии.
+
+```python
+from uuid import uuid4
+
+from discovery.l0 import generate_l0, prepare_tables
+from discovery.worker import connect_iceberg
+
+source, target = prepare_tables(
+    engine,
+    connect_iceberg(),
+    [("sales", "orders"), ("crm", "customers")],
+)
+result = generate_l0(
+    engine,
+    source=source,
+    allowed=[target],
+    domain_revision=revision,
+    search_scope="inter_domain",
+    top_k=2,
+    operation_id=uuid4(),
+)
+```
+
+Значение `revision` указывает на опубликованную конфигурацию M22, которая
+включает оба namespace в область поиска и назначает им разные домены.
+Повтор с теми же входными данными и `operation_id` возвращает сохранённый
+результат запуска. `blocking.comparisons` показывает число пар после
+блокировки, `blocking.exclusions` содержит агрегированные причины исключения,
+а `considered_pairs` содержит признаки и решение по каждой рассмотренной паре.
+
+Токенизация делит слова по разделителям и границам
+регистра, применяет `casefold` и нормализует `client` в `customer`.
+Одинаковое нормализованное имя с информативной частью или общий
+информативный токен имени или описания колонки открывает блок совместимых
+типов. Токены `id`, `identifier`, `key` и `value` сами по себе блок
+не открывают. Семьи `int/long` и `float/double` допускают безопасное
+расширение. Для `decimal` и `fixed` параметры типов должны совпадать.
+
+По умолчанию L0 использует конфигурацию `l0-v2` и область `all`.
+Область `intra_domain` включает другие таблицы домена источника.
+Область `inter_domain` включает таблицы остальных доменов.
+При `all` для каждой исходной колонки действуют два независимых лимита
+уникальных целевых колонок. `top_k_intra` применяется внутри её домена,
+а `top_k_inter` действует на все чужие домены вместе. Для каждой группы без
+переопределения применяется `top_k`, по умолчанию 2. В Python `top_k`
+принимает положительные целые, а переопределения принимают целые от 1 до 100.
+
+После штрафа за точную кардинальность не более двух приоритет
+определяют совпадение нормализованного имени, число общих токенов имени,
+число общих токенов с участием описания и точное совпадение типа. Равные
+приоритеты разрешаются по идентификатору таблицы и ID поля. Профиль
+подбирается по полному pin, а кардинальность при отсутствии точной статистики
+отмечается как `unknown`. M23 сохраняет гипотезы `join_candidate`
+в состоянии `proposed` с уровнем проверки 0 и пустым score.
+
+Для очереди `handle_l0(engine, lease)` принимает задание `generate_l0`
+с полями `source`, `allowed`, `domain_revision`, `top_k` и
+`config_version`. Для `l0-v2` доступны `search_scope`, `top_k_intra` и
+`top_k_inter`. Для прежних заданий с `l0-v1` применяется междоменный
+поиск с одним лимитом `top_k`. Каждая закреплённая версия передаётся
+объектом с полями `identity` и `version`. Публикация и запись результата
+попытки выполняются в одной транзакции под действующим lease.
+
+### Метаданные и оценка L1 (M25)
+
+Worker принимает задания `generate_l0` и `generate_l1`. Для `generate_l1`
+используйте тот же формат payload. L1 оценивает кандидатов
+из shortlist L0 по профилям M21 для точных версий таблиц и ID полей.
+
+Оценка `l1-v1` от 0 до 1 задаёт порядок ранжирования. Совместимость
+полностью покрытых целочисленных диапазонов повышает оценку, а
+непересекающиеся диапазоны понижают её. Точная доля NULL даёт небольшой
+вклад за заполненность. При неполном покрытии или наличии delete-файлов
+соответствующая метрика не даёт вклада. Результат включает причины
+доступности признаков и число файлов без значений границ. Все пары
+сохраняют статус `proposed` и область проверки `metadata`.
+
+Для каждого кандидата результат возвращает `l0_revision`, номер ревизии
+L1 в `revision`, `score`, `features`, `contributions` и `limitations`.
+Обе ревизии, evidence `metadata_l1` и результат задания сохраняются
+в одной транзакции. При истечении lease во время публикации транзакция
+откатывается, и очередь может повторить задание.
+
+### Запуск обнаружения и просмотр гипотез (M26, D2)
+
+Используйте отдельный стенд по разделу [«Локальный стенд M01–M14»](#локальный-стенд-m01m14).
+Из корня разработки загрузите его `.env`, запустите PostgreSQL, S3, Lakekeeper
+и Trino и создайте данные M07.
+
+```bash
+set -a
+source .env
+set +a
+docker compose up -d --wait discovery-db storage
+python -m alembic upgrade head
+docker compose up -d --wait lakekeeper
+python -m discovery.catalog_bootstrap
+docker compose up -d --wait trino
+python -m discovery fixtures --prefix d2demo --seed 42
+```
+
+Зарегистрируйте актуальные pins таблиц и опубликуйте конфигурацию M22 для
+трёх демонстрационных namespace. Скрипт публикует полный снимок scope
+выделенного стенда.
+
+```bash
+python - <<'PYTHON'
+from discovery.db import create_discovery_engine
+from discovery.db.domains import DomainRegistryRepository
+from discovery.domain_registry import DomainConfig, NamespaceMapping
+from discovery.fixtures import fixture_names
+from discovery.l0 import prepare_tables
+from discovery.worker import connect_iceberg
+
+engine = create_discovery_engine()
+try:
+    names = fixture_names("d2demo")
+    domain_by_role = {role: role for role in names}
+    pins = prepare_tables(engine, connect_iceberg(), [name[1:] for name in names.values()])
+    mappings = [
+        NamespaceMapping(
+            catalog_id=pin.identity.catalog_id,
+            namespace=(name[1],),
+            domain_id=domain_by_role[role],
+        )
+        for (role, name), pin in zip(names.items(), pins, strict=True)
+    ]
+    repository = DomainRegistryRepository(engine)
+    repository.publish(
+        DomainConfig(domains=sorted(set(domain_by_role.values())), mappings=mappings, scope=mappings),
+        expected_revision=repository.get_snapshot().revision,
+    )
+    for role, pin in zip(names, pins, strict=True):
+        print(f"{role} {pin.identity.catalog_id}:{pin.identity.table_uuid}")
+finally:
+    engine.dispose()
+PYTHON
+```
+
+В этой конфигурации у каждой таблицы свой домен, поэтому запрос
+с `search_scope: "intra_domain"` вернёт пустой список кандидатов.
+Чтобы увидеть обе группы, замените в скрипте строку с `domain_by_role`
+и опубликуйте конфигурацию перед запуском обнаружения.
+
+```python
+domain_by_role = {"customers": "sales", "orders": "sales", "customer_events": "analytics"}
+```
+
+Для источника `customers` таблица `orders` тогда относится к
+`intra_domain`, а `customer_events` — к `inter_domain`.
+Выполняйте запросы от admin или укажите для reader новые имена доменов
+в `DISCOVERY_API_READER_DOMAINS` и добавьте ID обеих целей в
+`DISCOVERY_API_READER_TABLES`, если нужны обе пары. Чтобы отфильтровать
+пару с `orders`, используйте `domain=sales`.
+
+Для результата с метриками диапазонов и долей NULL подготовьте профили
+M21 для этих же pins **до** запуска обнаружения. Используйте
+[порядок сбора M21](#профиль-закреплённой-версии-iceberg-m21), взяв
+`pin.identity.model_dump(mode="json")` для `payload.table_identity`,
+`pin.version.model_dump(mode="json")` для `target_version` и домен из
+`mappings` для вызова `collector.collect`. Автоматическая приёмка ниже
+выполняет этот сбор сама на своих M07-таблицах. При отсутствии профиля
+гипотеза сохраняется, а evidence L1 показывает причины отсутствия метрик.
+
+Скачайте JavaScript и CSS Swagger UI во временный каталог.
+
+```bash
+export DISCOVERY_SWAGGER_UI_DIR="$(mktemp -d)"
+curl -fL 'https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js' \
+    -o "$DISCOVERY_SWAGGER_UI_DIR/swagger-ui-bundle.js"
+curl -fL 'https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css' \
+    -o "$DISCOVERY_SWAGGER_UI_DIR/swagger-ui.css"
+```
+
+Задайте независимые токены M15. Для reader укажите разрешённые домены и ID
+таблиц из вывода подготовки в двух JSON-массивах.
+Подставьте вместо значений в угловых скобках полные ID, включая ID каталога.
+
+```bash
+export DISCOVERY_API_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export DISCOVERY_API_READER_TOKEN="$(openssl rand -hex 32)"
+export DISCOVERY_API_READER_DOMAINS='["orders", "customers"]'
+export DISCOVERY_API_READER_TABLES='["<orders asset_id>", "<customers asset_id>"]'
+python -m uvicorn discovery.api:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+Обе роли видят таблицы с подтверждённым текущим pin, namespace в текущем
+scope и известным доменом. Для reader дополнительно должны совпасть оба
+разрешительных списка. Отсутствующий список или `[]` закрывает доступ.
+После повторного чтения таблицы через `prepare_tables` реестр подтверждает
+актуальный pin, в том числе при возврате Iceberg к ранее известной версии.
+
+Чтобы увидеть гипотезы для пар `customers` с `orders` и `customer_events`,
+запустите обнаружение от admin с исходной таблицей `customers`. Reader с
+настройками из примера видит только пару `customers` и `orders`.
+
+1. В `http://127.0.0.1:8000/docs` нажмите **Authorize**, введите значение
+   токена admin и закройте диалог. Через **Try it out** вызовите
+   `GET /v1/assets` и возьмите ID таблицы `customers`.
+2. В `POST /v1/discovery-runs` нажмите **Try it out**, задайте
+   `Idempotency-Key`, например `d2demo-1`, и тело
+   `{"asset_id":"<customers asset_id>","top_k":2}`. Ответ 202 содержит
+   `job_id`, а заголовок `Location` указывает на `GET /v1/jobs/{id}`.
+   До запуска подготовленного отдельно worker статус — `queued`.
+3. Во втором терминале с тем же окружением стенда запустите
+   `python -m discovery worker --poll-interval 1`. Дождитесь статуса
+   `succeeded` в `GET /v1/jobs/{id}`.
+4. Откройте `GET /v1/assets/{id}/relations` с ID `customers` без фильтра по
+   домену. С `limit=1` используйте `next_cursor` как `cursor` следующей
+   страницы. Чтобы оставить только гипотезу с `orders`, укажите
+   `domain=orders`. Передайте ID любой найденной гипотезы в
+   `GET /v1/relations/{id}` и `GET /v1/relations/{id}/evidence`.
+   Evidence показывает структурную причину L0 и метаданные оценки L1,
+   включая вклад каждого признака и ограничения проверки. В новых запусках
+   evidence содержит также `search_scope`, `top_k`, эффективные `top_k_intra`
+   и `top_k_inter`, а также `domain_relation` для пары по закреплённой ревизии
+   доменов. Поле `scope` описывает область проверки и сохраняет значение
+   `metadata`.
+
+Чтобы запустить поиск внутри домена, передайте `search_scope: "intra_domain"`
+в теле запроса. Для поиска в обеих группах с разными лимитами задайте
+`search_scope: "all"` и переопределите лимиты нужных групп. В HTTP `top_k`
+и оба переопределения принимают целые от 1 до 100. Для новой настройки
+используйте новый `Idempotency-Key`. Повтор ключа с прежней таблицей и
+теми же эффективными настройками возвращает прежний `job_id`, а изменение
+настроек возвращает 409. Для повторов ключей исторических запусков
+`l0-v1` передавайте прежние `asset_id` и `top_k`.
+
+```bash
+curl -i http://127.0.0.1:8000/v1/discovery-runs \
+  -H "Authorization: Bearer $DISCOVERY_API_ADMIN_TOKEN" \
+  -H 'Idempotency-Key: d2demo-intra' \
+  -H 'Content-Type: application/json' \
+  -d '{"asset_id":"<customers asset_id>","search_scope":"intra_domain"}'
+
+curl -i http://127.0.0.1:8000/v1/discovery-runs \
+  -H "Authorization: Bearer $DISCOVERY_API_ADMIN_TOKEN" \
+  -H 'Idempotency-Key: d2demo-all' \
+  -H 'Content-Type: application/json' \
+  -d '{"asset_id":"<customers asset_id>","search_scope":"all","top_k_intra":1,"top_k_inter":3}'
+```
+
+Для автоматической приёмки используйте окружение стенда и локальный Swagger
+из шагов выше. Установите Playwright в development-окружение и его Chromium
+либо используйте подготовленное окружение с браузером. Если браузеры
+установлены в нестандартный каталог, задайте его через
+`PLAYWRIGHT_BROWSERS_PATH`.
+
+```bash
+uv pip install --python "$(command -v python)" 'playwright==1.66.0'
+python -m playwright install chromium
+export DISCOVERY_ACCEPTANCE=1
+export DISCOVERY_ARTIFACTS_DIR="$(realpath -m ../artifacts)"
+mkdir -p "$DISCOVERY_ARTIFACTS_DIR/acceptance/M26"
+python -m pytest -q tests/acceptance/test_m26.py \
+    --junitxml="$DISCOVERY_ARTIFACTS_DIR/acceptance/M26/junit.xml"
+```

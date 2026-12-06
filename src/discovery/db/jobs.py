@@ -17,7 +17,12 @@ from discovery.db.schema import job_attempts, jobs
 type JsonValue = (
     None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 )
+type JsonObject = dict[str, JsonValue]
 type JobStatus = Literal["queued", "running", "succeeded", "failed"]
+
+
+class InvalidJobError(ValueError):
+    """The job type or inputs do not identify a supported operation."""
 
 
 class IdempotencyConflictError(ValueError):
@@ -52,9 +57,16 @@ class JobLease:
     expires_at: datetime
 
 
+type JobPublication = Callable[[Connection, JobLease], JsonObject]
+
+
 class JobRepository:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine.execution_options(isolation_level="READ COMMITTED")
+
+    @property
+    def engine(self) -> Engine:
+        return self._engine
 
     def enqueue(
         self,
@@ -108,6 +120,25 @@ class JobRepository:
                         f"Different job inputs for idempotency key {idempotency_key!r}"
                     )
         return self._to_job(row)
+
+    def get(self, job_id: UUID, *, connection: Connection | None = None) -> Job | None:
+        return self._find(connection, id=job_id)
+
+    def get_by_key(
+        self, key: str, *, connection: Connection | None = None
+    ) -> Job | None:
+        return self._find(connection, idempotency_key=key)
+
+    def _find(self, connection: Connection | None, **identity: object) -> Job | None:
+        with (
+            self._engine.connect() if connection is None else nullcontext(connection)
+        ) as active_connection:
+            row = (
+                active_connection.execute(select(jobs).filter_by(**identity))
+                .mappings()
+                .one_or_none()
+            )
+            return self._to_job(row) if row is not None else None
 
     def claim(
         self, *, owner: str, lease_duration: timedelta, max_attempts: int | None = None
@@ -231,6 +262,18 @@ class JobRepository:
             error=error,
             publish=publish,
         )
+
+    def complete_publication(
+        self, lease: JobLease, publication: JobPublication
+    ) -> JsonObject:
+        """Publish and persist the returned report under the current lease."""
+        result: JsonObject = {}
+
+        def publish(connection: Connection) -> None:
+            result.update(publication(connection, lease))
+
+        self.complete(lease, result=result, publish=publish)
+        return result
 
     def heartbeat(self, lease: JobLease, *, lease_duration: timedelta) -> JobLease:
         """Extend the current attempt using PostgreSQL time."""
